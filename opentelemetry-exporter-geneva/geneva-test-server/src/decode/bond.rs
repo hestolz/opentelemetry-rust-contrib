@@ -62,6 +62,9 @@ pub(crate) struct SchemaField {
     pub(crate) name: String,
     pub(crate) field_id: u16,
     pub(crate) type_id: BondDataType,
+    /// The field's `SpecificType` attribute, e.g. `DateTime` for a date-time string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) specific_type: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +93,15 @@ pub(crate) fn decode_schema(bytes: &[u8]) -> Result<DecodedSchema> {
     for index in 0..field_count {
         let name = read_bond_string(&mut cursor)?;
         let _qualified = read_bond_string(&mut cursor)?;
-        skip(&mut cursor, 4 + 1 + 8 + 8 + 8 + 4 + 4 + 1 + 3)?;
+        let mut specific_type = None;
+        for _ in 0..read_u32(&mut cursor)? {
+            let key = read_bond_string(&mut cursor)?;
+            let value = read_bond_string(&mut cursor)?;
+            if key == "SpecificType" {
+                specific_type = Some(value);
+            }
+        }
+        skip(&mut cursor, 1 + 8 + 8 + 8 + 4 + 4 + 1 + 3)?;
         let field_id = read_u16(&mut cursor)?;
         let type_id = BondDataType::from_u8(read_u8(&mut cursor)?)?;
         skip(&mut cursor, 2 + 1 + 1 + 1 + 1)?;
@@ -99,6 +110,7 @@ pub(crate) fn decode_schema(bytes: &[u8]) -> Result<DecodedSchema> {
             name,
             field_id,
             type_id,
+            specific_type,
         });
 
         if index + 1 != field_count {

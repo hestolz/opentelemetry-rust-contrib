@@ -56,11 +56,11 @@ macro_rules! impl_to_le_bytes {
     };
 }
 
-impl_to_le_bytes!(i32, i64, u32, f64);
+impl_to_le_bytes!(i32, i64, u32, u64, f64);
 
 impl BondWriter {
     /// Write primitive numeric type to buffer in little-endian format
-    /// Works for i32, i64, u32, f64.
+    /// Works for i32, i64, u32, u64, f64.
     #[inline]
     pub fn write_numeric<T>(buffer: &mut Vec<u8>, value: T)
     where
@@ -97,12 +97,29 @@ impl BondWriter {
     }
 }
 
+/// Key of the Bond field attribute that tells Geneva how to interpret a field's value.
+pub(crate) const SPECIFIC_TYPE_ATTRIBUTE: &str = "SpecificType";
+
+/// `SpecificType` value marking a string field as a date-time, as the Geneva Monitoring Agent writes it.
+pub(crate) const SPECIFIC_TYPE_DATE_TIME: &str = "DateTime";
+
 /// Field definition for dynamic schemas
 #[derive(Clone, Debug)]
 pub(crate) struct FieldDef {
     pub name: Cow<'static, str>,
     pub field_id: u16,
     pub type_id: BondDataType,
+    /// Value of the field's `SpecificType` attribute, if it has one (e.g. `DateTime` for a date-time string).
+    pub specific_type: Option<&'static str>,
+}
+
+impl FieldDef {
+    fn encoded_attributes_size(&self) -> usize {
+        // Attribute count, then a length-prefixed key and value for each attribute.
+        4 + self.specific_type.map_or(0, |value| {
+            4 + SPECIFIC_TYPE_ATTRIBUTE.len() + 4 + value.len()
+        })
+    }
 }
 
 /// Schema definition that can be built dynamically
@@ -175,8 +192,7 @@ impl<'a> DynamicSchema<'a> {
         // Empty qualified name
         let mut size = 4; // 0u32 for empty string
 
-        // Field attributes and data
-        size += 4; // attributes (0u32)
+        // Field modifier and data (the attributes map is counted per field)
         size += 1; // modifier (0u8)
 
         // Default values block for field
@@ -220,6 +236,7 @@ impl<'a> DynamicSchema<'a> {
 
             // Variable field name
             size += 4 + field.name.len(); // name length + bytes
+            size += field.encoded_attributes_size();
 
             // Padding after each field except the last
             if !is_last {
@@ -302,8 +319,15 @@ fn write_field_def<W: Write>(writer: &mut W, field: &FieldDef, is_last: bool) ->
     // Empty qualified name
     write_bond_string(writer, "")?;
 
-    // Attributes
-    writer.write_all(&0u32.to_le_bytes())?;
+    // Attributes map
+    match field.specific_type {
+        Some(value) => {
+            writer.write_all(&1u32.to_le_bytes())?;
+            write_bond_string(writer, SPECIFIC_TYPE_ATTRIBUTE)?;
+            write_bond_string(writer, value)?;
+        }
+        None => writer.write_all(&0u32.to_le_bytes())?,
+    }
 
     // Modifier
     writer.write_all(&[0u8])?;
@@ -432,16 +456,19 @@ mod tests {
                 name: Cow::Borrowed("field1"),
                 type_id: BondDataType::BT_DOUBLE,
                 field_id: 1,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("field2"),
                 type_id: BondDataType::BT_STRING,
                 field_id: 2,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("field3"),
                 type_id: BondDataType::BT_INT32,
                 field_id: 3,
+                specific_type: None,
             },
         ];
 
@@ -457,16 +484,19 @@ mod tests {
                 name: Cow::Borrowed("timestamp"),
                 type_id: BondDataType::BT_STRING,
                 field_id: 1,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("severity"),
                 type_id: BondDataType::BT_INT32,
                 field_id: 2,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("message"),
                 type_id: BondDataType::BT_STRING,
                 field_id: 3,
+                specific_type: None,
             },
         ];
 
@@ -484,11 +514,13 @@ mod tests {
                 name: Cow::Owned(dynamic_field_name),
                 type_id: BondDataType::BT_STRING,
                 field_id: 1,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("static_field"),
                 type_id: BondDataType::BT_INT32,
                 field_id: 2,
+                specific_type: None,
             },
         ];
 
@@ -518,6 +550,7 @@ mod tests {
                     name: Cow::Owned(format!("field_with_long_name_{i}")),
                     type_id: BondDataType::BT_STRING,
                     field_id: i as u16 + 1,
+                    specific_type: None,
                 })
                 .collect();
 
@@ -535,5 +568,46 @@ mod tests {
                 "Exact size calculation {exact_size} does not match actual size {actual_size} for {description}"
             );
         }
+    }
+
+    /// Scenario: A schema has a date-time field between fields without attributes.
+    /// Guarantees: The date-time field's attributes map holds `SpecificType=DateTime` as Bond Simple Binary
+    /// writes a map (count, then length-prefixed key and value), the other fields' maps are empty, and the
+    /// exact-size calculation still matches the encoded size.
+    #[test]
+    fn date_time_field_writes_specific_type_attribute() {
+        let field = |name: &'static str, field_id, specific_type| FieldDef {
+            name: Cow::Borrowed(name),
+            field_id,
+            type_id: BondDataType::BT_STRING,
+            specific_type,
+        };
+        let fields = [
+            field("a", 1, None),
+            field("TIMESTAMP", 2, Some(SPECIFIC_TYPE_DATE_TIME)),
+            field("b", 3, None),
+        ];
+
+        let schema = DynamicSchema::new("MdsContainer", "", &fields);
+        let encoded = schema.encode().unwrap();
+        assert_eq!(schema.calculate_exact_encoded_size(), encoded.len());
+
+        let mut date_time_def = Vec::new();
+        write_field_def(&mut date_time_def, &fields[1], false).unwrap();
+        let mut expected_start = Vec::new();
+        write_bond_string(&mut expected_start, "TIMESTAMP").unwrap();
+        write_bond_string(&mut expected_start, "").unwrap();
+        expected_start.extend_from_slice(&1u32.to_le_bytes());
+        write_bond_string(&mut expected_start, "SpecificType").unwrap();
+        write_bond_string(&mut expected_start, "DateTime").unwrap();
+        assert!(date_time_def.starts_with(&expected_start));
+
+        let mut plain_def = Vec::new();
+        write_field_def(&mut plain_def, &fields[0], false).unwrap();
+        assert_eq!(
+            plain_def.len() + 4 + "SpecificType".len() + 4 + "DateTime".len() + "TIMESTAMP".len()
+                - "a".len(),
+            date_time_def.len()
+        );
     }
 }

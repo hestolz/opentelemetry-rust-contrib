@@ -116,26 +116,31 @@ mod tests {
                 name: "Float64Col".into(),
                 type_id: BondDataType::BT_DOUBLE,
                 field_id: 1u16,
+                specific_type: None,
             },
             FieldDef {
                 name: "Int32Col".into(),
                 type_id: BondDataType::BT_INT32,
                 field_id: 2u16,
+                specific_type: None,
             },
             FieldDef {
                 name: "Int64Col".into(),
                 type_id: BondDataType::BT_INT64,
                 field_id: 3u16,
+                specific_type: None,
             },
             FieldDef {
                 name: "BoolCol".into(),
                 type_id: BondDataType::BT_BOOL,
                 field_id: 4u16,
+                specific_type: None,
             },
             FieldDef {
                 name: "StringCol".into(),
                 type_id: BondDataType::BT_WSTRING,
                 field_id: 5u16,
+                specific_type: None,
             },
         ];
 

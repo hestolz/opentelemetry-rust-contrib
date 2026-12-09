@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- **Breaking:** Add `LogsConfig::row_layout` to choose how log records become
+  Geneva rows. `LogRowLayout::CommonSchema`, the default, keeps the current
+  columns. `LogRowLayout::Attributes` writes only a `TIMESTAMP` column (the
+  record time with 7 fractional digits, marked `SpecificType=DateTime`)
+  followed by the record's attributes: no Common Schema, `Tenant`/`Role`/
+  `RoleInstance`, resource or scope columns, matching the rows the Geneva
+  Monitoring Agent writes. `AttributesRowLayout::with_type_hints_attribute`
+  names a record attribute whose value (for example
+  `Level=i32;Seq=u64;PreciseTimeStamp=dt`) writes integer attributes as int32,
+  uint64 or date-time columns; that attribute isn't written. `LogsConfig` now
+  implements `Default`, so existing struct literals can add
+  `..Default::default()`. `GenevaClient::new` rejects an empty type hint
+  attribute name.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added

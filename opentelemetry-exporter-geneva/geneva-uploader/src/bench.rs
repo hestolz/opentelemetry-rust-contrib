@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod benchmarks {
+    use crate::client::LogRowLayout;
     use crate::payload_encoder::lz4_chunked_compression::lz4_chunked_compression;
     use crate::payload_encoder::otlp_encoder::{MetadataFields, OtlpEncoder};
     use criterion::{BenchmarkId, Criterion, Throughput};
@@ -194,6 +195,7 @@ mod benchmarks {
                                 black_box(&metadata),
                                 "Log",
                                 None,
+                                &LogRowLayout::CommonSchema,
                             )
                             .unwrap();
                         black_box(res);
@@ -231,6 +233,7 @@ mod benchmarks {
                                 black_box(&metadata),
                                 "Log",
                                 None,
+                                &LogRowLayout::CommonSchema,
                             )
                             .unwrap();
                         black_box(res);
@@ -258,7 +261,13 @@ mod benchmarks {
             b.iter(|| {
                 let view = RawLogsData::new(black_box(mixed_request_bytes.as_slice()));
                 let res = encoder
-                    .encode_logs_from_view(black_box(&view), black_box(&metadata), "Log", None)
+                    .encode_logs_from_view(
+                        black_box(&view),
+                        black_box(&metadata),
+                        "Log",
+                        None,
+                        &LogRowLayout::CommonSchema,
+                    )
                     .unwrap();
                 black_box(res);
             });

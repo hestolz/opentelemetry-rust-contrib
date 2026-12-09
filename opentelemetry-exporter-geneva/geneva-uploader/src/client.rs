@@ -181,10 +181,73 @@ fn validate_identity_components(components: &[(String, String)]) -> Result<(), S
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LogsConfig {
     pub default_event_name: Option<String>,
     pub event_name_mapping: Option<LogsEventNameMapping>,
+    /// How each log record becomes a Geneva row. Defaults to [`LogRowLayout::CommonSchema`].
+    pub row_layout: LogRowLayout,
+}
+
+/// How each log record becomes a row (a Bond struct) in the uploaded blob.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogRowLayout {
+    /// Common Schema 4.0 columns (`env_name`, `env_ver`, `TIMESTAMP`, `env_time`, `Tenant`, `Role`,
+    /// `RoleInstance`, `name`, `severityNumber`, and so on), followed by the record's attributes and the
+    /// resource and scope attributes. Records carrying Common Schema `PartA.`/`PartB.`/`PartC.`
+    /// attributes are mapped onto those columns.
+    #[default]
+    CommonSchema,
+    /// `TIMESTAMP` followed by the record's attributes and nothing else, the row shape the Geneva
+    /// Monitoring Agent writes. See [`AttributesRowLayout`].
+    Attributes(AttributesRowLayout),
+}
+
+/// Settings for [`LogRowLayout::Attributes`].
+///
+/// Each row is a `TIMESTAMP` column (the record's time, or its observed time if the time is 0, written as
+/// `YYYY-MM-DDTHH:MM:SS.fffffffZ` and marked as a date-time) followed by one column per log record attribute,
+/// in the order the record supplies them. A record attribute named `TIMESTAMP` is skipped, as are attributes
+/// whose values are maps, arrays or bytes. Resource and scope attributes, the record's body, severity, event
+/// name and trace context, and the `Tenant`/`Role`/`RoleInstance` columns are not written; the identity still
+/// goes into the upload's metadata as it does for the Common Schema layout.
+///
+/// OTLP attribute values can't express every Bond type, so a record can carry a type hint attribute (see
+/// [`with_type_hints_attribute`](Self::with_type_hints_attribute)) naming the columns that need one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AttributesRowLayout {
+    /// Key of the record attribute that carries type hints, if any. See
+    /// [`with_type_hints_attribute`](Self::with_type_hints_attribute).
+    pub type_hints_attribute: Option<String>,
+}
+
+impl AttributesRowLayout {
+    /// An attributes layout without type hints.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read Bond types from the record attribute with this key. The attribute itself is not written.
+    ///
+    /// Its value is a string of `Name=type` entries separated by `;`, for example
+    /// `Level=i32;Seq=u64;PreciseTimeStamp=dt`. Each entry applies to the record attribute called `Name`,
+    /// whose value must be an integer:
+    /// - `i32`: written as a 32-bit integer; the value must be in the `i32` range.
+    /// - `u64`: written as an unsigned 64-bit integer with the same bits as the `i64` value, so producers
+    ///   send a `u64` above `i64::MAX` as the `i64` with the same bit pattern.
+    /// - `dt`: nanoseconds since the Unix epoch, written as a date-time in the same format as `TIMESTAMP`.
+    ///
+    /// Other attributes don't need hints: strings, booleans, `i64` and `f64` values keep their own types.
+    /// Unknown types and malformed entries are ignored, and a value that doesn't suit its hint is written
+    /// with its own type. `GenevaClient::new` rejects an empty key.
+    #[must_use]
+    pub fn with_type_hints_attribute(mut self, key: impl Into<String>) -> Self {
+        self.type_hints_attribute = Some(key.into());
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +387,7 @@ pub struct GenevaClient {
     metadata_fields: MetadataFields,
     log_table_name: Arc<str>,
     log_event_name_mapping: Option<LogsEventNameMapping>,
+    log_row_layout: LogRowLayout,
     span_table_name: Arc<str>,
     span_event_name_mapping: Option<SpanEventNameMapping>,
     obo_event_map: Option<OboEventMap>,
@@ -335,6 +399,7 @@ pub struct GenevaClient {
 struct ClientParts {
     log_table_name: Arc<str>,
     log_event_name_mapping: Option<LogsEventNameMapping>,
+    log_row_layout: LogRowLayout,
     span_table_name: Arc<str>,
     span_event_name_mapping: Option<SpanEventNameMapping>,
     metadata_fields: MetadataFields,
@@ -354,6 +419,17 @@ impl GenevaClient {
             .and_then(|logs| logs.event_name_mapping.as_ref())
         {
             mapping.validate()?;
+        }
+        if let Some(LogRowLayout::Attributes(layout)) =
+            cfg.logs.as_ref().map(|logs| &logs.row_layout)
+        {
+            if layout
+                .type_hints_attribute
+                .as_deref()
+                .is_some_and(|key| key.is_empty())
+            {
+                return Err("logs.row_layout type_hints_attribute must not be empty".to_string());
+            }
         }
         if let Some(mapping) = cfg
             .spans
@@ -385,9 +461,13 @@ impl GenevaClient {
 
         let spans_present = spans.is_some();
         let logs_present = logs.is_some();
-        let (log_default_event_name, log_event_name_mapping) = match logs {
-            Some(logs) => (logs.default_event_name, logs.event_name_mapping),
-            None => (None, None),
+        let (log_default_event_name, log_event_name_mapping, log_row_layout) = match logs {
+            Some(logs) => (
+                logs.default_event_name,
+                logs.event_name_mapping,
+                logs.row_layout,
+            ),
+            None => (None, None, LogRowLayout::default()),
         };
         let (span_default_event_name, span_event_name_mapping) = match spans {
             Some(spans) => (spans.default_event_name, spans.event_name_mapping),
@@ -417,6 +497,7 @@ impl GenevaClient {
                     default_event_name = %log_default_event_name.as_deref().unwrap_or("<none>"),
                     routing_key = %routing_key_desc,
                     event_mapping_count = mapping.events.len(),
+                    row_layout = ?log_row_layout,
                     "Configured logs event name routing"
                 );
             }
@@ -425,6 +506,7 @@ impl GenevaClient {
                     name: "client.new.logs_config",
                     target: "geneva-uploader",
                     default_event_name = %log_default_event_name.as_deref().unwrap_or("<none>"),
+                    row_layout = ?log_row_layout,
                     "Configured logs event name routing"
                 );
             }
@@ -513,6 +595,7 @@ impl GenevaClient {
             ClientParts {
                 log_table_name,
                 log_event_name_mapping,
+                log_row_layout,
                 span_table_name,
                 span_event_name_mapping,
                 metadata_fields,
@@ -530,6 +613,7 @@ impl GenevaClient {
             metadata_fields: parts.metadata_fields,
             log_table_name: parts.log_table_name,
             log_event_name_mapping: parts.log_event_name_mapping,
+            log_row_layout: parts.log_row_layout,
             span_table_name: parts.span_table_name,
             span_event_name_mapping: parts.span_event_name_mapping,
             obo_event_map: parts.obo_event_map,
@@ -707,6 +791,7 @@ impl GenevaClient {
                 &self.metadata_fields,
                 self.log_table_name.as_ref(),
                 self.log_event_name_mapping.as_ref(),
+                &self.log_row_layout,
             )
             .map_err(|e| {
                 debug!(
@@ -962,6 +1047,7 @@ mod tests {
             logs: logs.map(|default_event_name| LogsConfig {
                 default_event_name: Some(default_event_name.to_owned()),
                 event_name_mapping: None,
+                ..Default::default()
             }),
             spans: spans.map(|default_event_name| TracesConfig {
                 default_event_name: Some(default_event_name.to_owned()),
@@ -1231,6 +1317,7 @@ mod tests {
                 routing_key: LogsEventNameRoutingKey::EventName,
                 events: HashMap::new(),
             }),
+            ..Default::default()
         });
 
         let err = match GenevaClient::new(cfg) {
@@ -1238,6 +1325,23 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("events must be non-empty"));
+    }
+
+    #[test]
+    fn new_rejects_empty_type_hints_attribute() {
+        let mut cfg = build_config(None, None);
+        cfg.logs = Some(LogsConfig {
+            row_layout: LogRowLayout::Attributes(
+                AttributesRowLayout::new().with_type_hints_attribute(""),
+            ),
+            ..Default::default()
+        });
+
+        let err = match GenevaClient::new(cfg) {
+            Ok(_) => panic!("an empty type hints attribute must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("type_hints_attribute must not be empty"));
     }
 
     #[test]
@@ -1326,6 +1430,7 @@ mod tests {
                 routing_key: LogsEventNameRoutingKey::EventName,
                 events: HashMap::from([("   ".to_string(), Some("TableA".to_string()))]),
             }),
+            ..Default::default()
         });
 
         let err = match GenevaClient::new(cfg) {
@@ -1819,6 +1924,7 @@ mod tests {
                     routing_key,
                     events: HashMap::from([("src".to_string(), Some("Dest".to_string()))]),
                 }),
+                ..Default::default()
             });
             GenevaClient::new(cfg).expect("logs client with attribute routing should initialize");
         }
