@@ -1,6 +1,7 @@
 use geneva_test_server::testing::TestServer;
 use geneva_uploader::{
-    AccountRouting, AuthMethod, GenevaClient, GenevaClientConfig, LogsConfig, TracesConfig,
+    AccountRouting, AttributesRowLayout, AuthMethod, GenevaClient, GenevaClientConfig,
+    LogRowLayout, LogsConfig, TracesConfig,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
@@ -34,6 +35,7 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
         logs: Some(LogsConfig {
             default_event_name: None,
             event_name_mapping: None,
+            ..Default::default()
         }),
         spans: Some(TracesConfig {
             default_event_name: None,
@@ -176,6 +178,115 @@ async fn uploader_batch_is_accepted_and_decoded_by_test_server() {
     assert_eq!(payload["severityText"], "ERROR");
     assert_eq!(payload["operation"], "checkout");
     assert_eq!(payload["result"], 127);
+}
+
+#[tokio::test]
+#[ignore = "run by the dedicated geneva-uploader test-server CI job"]
+async fn attributes_layout_rows_are_decoded_by_test_server() {
+    let server = TestServer::start().await;
+    let client = GenevaClient::new(GenevaClientConfig {
+        endpoint: server.base_url().to_string(),
+        environment: "testenv".to_string(),
+        account: "testaccount".to_string(),
+        namespace: "TestNamespace".to_string(),
+        account_routing: AccountRouting::new("diag-test-account-group"),
+        region: "testregion".to_string(),
+        config_major_version: 1,
+        auth_method: AuthMethod::MockAuth,
+        tenant: "tenant-a".to_string(),
+        role_name: "checkout".to_string(),
+        role_instance: "instance-1".to_string(),
+        identity_components: Vec::new(),
+        msi_resource: None,
+        logs: Some(LogsConfig {
+            default_event_name: Some("MaEvent".to_string()),
+            row_layout: LogRowLayout::Attributes(
+                AttributesRowLayout::new().with_type_hints_attribute("mds.types"),
+            ),
+            ..Default::default()
+        }),
+        spans: None,
+        obo_event_map: None,
+    })
+    .expect("client should initialize");
+
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![string_attr("resource.attribute", "resource")],
+                ..Default::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    attributes: vec![string_attr("scope.attribute", "scope")],
+                    ..Default::default()
+                }),
+                log_records: vec![LogRecord {
+                    time_unix_nano: 1_718_432_000_123_456_000,
+                    event_name: "Ignored".to_string(),
+                    severity_number: 9,
+                    severity_text: "INFO".to_string(),
+                    body: Some(AnyValue {
+                        value: Some(Value::StringValue("ignored body".to_string())),
+                    }),
+                    attributes: vec![
+                        string_attr("mds.types", "Level=i32;Seq=u64;PreciseTimeStamp=dt"),
+                        string_attr("Tenant", "row-tenant"),
+                        int_attr("Level", 4),
+                        int_attr("Seq", -1),
+                        int_attr("PreciseTimeStamp", 1_718_432_000_987_654_300),
+                        string_attr("Message", "hello"),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let request_bytes = request.encode_to_vec();
+    let request_view = RawLogsData::new(&request_bytes);
+
+    let detail = upload_single_batch_and_wait(&client, &server, &request_view, &[]).await;
+    assert_eq!(detail["decode_status"], "decoded");
+    assert_eq!(detail["event_name"], "MaEvent");
+    assert_eq!(detail["row_count"], 1);
+
+    let schemas = detail["schemas"].as_array().expect("schemas array");
+    assert_eq!(schemas.len(), 1);
+    let fields: Vec<(&str, &str, Option<&str>)> = schemas[0]["fields"]
+        .as_array()
+        .expect("schema fields")
+        .iter()
+        .map(|field| {
+            (
+                field["name"].as_str().expect("field name"),
+                field["type_id"].as_str().expect("field type"),
+                field["specific_type"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            ("TIMESTAMP", "String", Some("DateTime")),
+            ("Tenant", "String", None),
+            ("Level", "Int32", None),
+            ("Seq", "Uint64", None),
+            ("PreciseTimeStamp", "String", Some("DateTime")),
+            ("Message", "String", None),
+        ]
+    );
+
+    let records = detail["records"].as_array().expect("records array");
+    assert_eq!(records.len(), 1);
+    let payload = &records[0]["payload"];
+    assert_eq!(payload["TIMESTAMP"], "2024-06-15T06:13:20.1234560Z");
+    assert_eq!(payload["Tenant"], "row-tenant");
+    assert_eq!(payload["Level"], 4);
+    assert_eq!(payload["Seq"], u64::MAX);
+    assert_eq!(payload["PreciseTimeStamp"], "2024-06-15T06:13:20.9876543Z");
+    assert_eq!(payload["Message"], "hello");
 }
 
 async fn upload_single_batch_and_wait(

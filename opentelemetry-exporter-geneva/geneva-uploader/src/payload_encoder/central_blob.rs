@@ -29,25 +29,35 @@ impl BatchMetadata {
     /// Format timestamp using DateTime::from_timestamp_nanos
     #[inline]
     fn format_timestamp(timestamp_nanos: u64) -> String {
-        let datetime = DateTime::from_timestamp_nanos(timestamp_nanos as i64);
-        Self::format_datetime(datetime)
+        let mut formatted = String::with_capacity(DOTNET_DATETIME_LEN);
+        write_dotnet_datetime(&mut formatted, timestamp_nanos as i64);
+        formatted
     }
+}
 
-    /// Format datetime as ISO 8601 with 7-digit precision
-    /// TODO: Revisit using datetime.format("%Y-%m-%dT%H:%M:%S%.7fZ") once chrono Display implementation is fixed
-    #[inline]
-    fn format_datetime(datetime: DateTime<Utc>) -> String {
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:07}Z",
-            datetime.year(),
-            datetime.month(),
-            datetime.day(),
-            datetime.hour(),
-            datetime.minute(),
-            datetime.second(),
-            datetime.nanosecond() / 100 // Convert nanoseconds to 7-digit precision
-        )
-    }
+/// Length of a date-time written by [`write_dotnet_datetime`] for years 0 through 9999.
+pub(crate) const DOTNET_DATETIME_LEN: usize = 28;
+
+/// Append `nanos` (since the Unix epoch, UTC) as ISO 8601 with 7 fractional digits and a `Z` suffix,
+/// e.g. `2026-12-09T20:06:23.6070000Z`. This is the .NET round-trip format that the Geneva Monitoring
+/// Agent uses for date-time values.
+/// TODO: Revisit using datetime.format("%Y-%m-%dT%H:%M:%S%.7fZ") once chrono Display implementation is fixed
+pub(crate) fn write_dotnet_datetime(out: &mut String, nanos: i64) {
+    use std::fmt::Write as _;
+
+    let datetime: DateTime<Utc> = DateTime::from_timestamp_nanos(nanos);
+    // Writing to a String can't fail.
+    let _ = write!(
+        out,
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:07}Z",
+        datetime.year(),
+        datetime.month(),
+        datetime.day(),
+        datetime.hour(),
+        datetime.minute(),
+        datetime.second(),
+        datetime.nanosecond() / 100 // Convert nanoseconds to 7-digit precision
+    );
 }
 
 /// Helper to encode UTF-8 Rust str to UTF-16LE bytes
@@ -246,11 +256,13 @@ mod tests {
                 name: Cow::Borrowed("foo"),
                 type_id: crate::payload_encoder::bond_encoder::BondDataType::BT_INT32,
                 field_id: 1u16,
+                specific_type: None,
             },
             FieldDef {
                 name: Cow::Borrowed("bar"),
                 type_id: crate::payload_encoder::bond_encoder::BondDataType::BT_STRING,
                 field_id: 2u16,
+                specific_type: None,
             },
         ];
         let schema_obj = BondEncodedSchema::from_fields("TestStruct", "test.namespace", &fields);

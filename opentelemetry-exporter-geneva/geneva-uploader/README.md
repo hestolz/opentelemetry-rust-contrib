@@ -68,6 +68,34 @@ for batch in &batches {
 }
 ```
 
+## Log row layouts
+
+`LogsConfig::row_layout` controls which columns each log record becomes.
+
+- `LogRowLayout::CommonSchema` (the default) writes the Common Schema 4.0
+  columns (`env_name`, `env_ver`, `TIMESTAMP`, `env_time`, `Tenant`, `Role`,
+  `RoleInstance`, `name`, `severityNumber`, and so on), then the record's
+  attributes and the resource and scope attributes.
+- `LogRowLayout::Attributes` writes a `TIMESTAMP` column and then the record's
+  attributes, and nothing else, which is the row shape the Geneva Monitoring
+  Agent writes. Use it when the attributes already are the event's columns,
+  for example rows that an agent passes through otap-dataflow.
+
+OTLP attribute values can't express every Bond type, so the attributes layout
+can read a type hint attribute that names columns needing another type:
+
+```rust
+let logs = LogsConfig {
+    row_layout: LogRowLayout::Attributes(
+        AttributesRowLayout::new().with_type_hints_attribute("mds.types"),
+    ),
+    ..Default::default()
+};
+// A record with the attribute `mds.types` = "Level=i32;Seq=u64;PreciseTimeStamp=dt"
+// gets an int32 `Level`, a uint64 `Seq` (from the i64 with the same bits) and a
+// date-time `PreciseTimeStamp` (from nanoseconds since the Unix epoch).
+```
+
 ## C/C++ FFI
 
 For C/C++ callers, the `geneva-uploader-ffi` crate wraps `GenevaClient` behind
