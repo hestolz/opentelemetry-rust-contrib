@@ -979,6 +979,9 @@ struct BatchData {
     schemas: Vec<CentralSchemaEntry>,
     events: Vec<CentralEventEntry>,
     metadata: BatchMetadata,
+    /// Earliest and latest non-zero row time, compared as the signed times they are (OTLP and Arrow times are
+    /// signed nanoseconds; views return their bits as u64), so a time before 1970 doesn't invert the range.
+    time_range: Option<(i64, i64)>,
 }
 
 impl BatchData {
@@ -1110,10 +1113,11 @@ impl LogBatchAccumulator {
                     schemas: Vec::new(),
                     events: Vec::new(),
                     metadata: BatchMetadata {
-                        start_time: if timestamp == 0 { u64::MAX } else { timestamp },
-                        end_time: timestamp,
+                        start_time: 0,
+                        end_time: 0,
                         schema_ids: String::new(),
                     },
+                    time_range: None,
                 },
             );
         }
@@ -1121,8 +1125,11 @@ impl LogBatchAccumulator {
         let entry = self.batches.get_mut(batch_key).unwrap();
 
         if timestamp != 0 {
-            entry.metadata.start_time = entry.metadata.start_time.min(timestamp);
-            entry.metadata.end_time = entry.metadata.end_time.max(timestamp);
+            let time = timestamp as i64;
+            entry.time_range = Some(match entry.time_range {
+                Some((start, end)) => (start.min(time), end.max(time)),
+                None => (time, time),
+            });
         }
 
         // Find or create schema (reverse comparison: dynamic attrs vary more)
@@ -1198,14 +1205,13 @@ impl LogBatchAccumulator {
                 event_name: batch_event_name.to_string(),
                 account_group: String::new(),
                 data: compressed,
-                metadata: BatchMetadata {
-                    start_time: if batch_data.metadata.start_time == u64::MAX {
-                        0
-                    } else {
-                        batch_data.metadata.start_time
-                    },
-                    end_time: batch_data.metadata.end_time,
-                    schema_ids: batch_data.metadata.schema_ids,
+                metadata: {
+                    let (start, end) = batch_data.time_range.unwrap_or((0, 0));
+                    BatchMetadata {
+                        start_time: start as u64,
+                        end_time: end as u64,
+                        schema_ids: batch_data.metadata.schema_ids,
+                    }
                 },
                 row_count: events_count,
             });
@@ -1225,7 +1231,7 @@ enum TypeHint {
     Int32,
     /// `u64`: the value's bits, written as `BT_UINT64`.
     UInt64,
-    /// `dt`: nanoseconds since the Unix epoch, written as a date-time string.
+    /// `dt`: nanoseconds since the Unix epoch, written as a date-time string; or date-time text, written as is.
     DateTime,
 }
 
@@ -1282,13 +1288,16 @@ impl AttributesRowEncoder {
             type_id: BondDataType::BT_STRING,
             specific_type: Some(SPECIFIC_TYPE_DATE_TIME),
         });
-        self.write_datetime(&mut row, i64::try_from(timestamp).unwrap_or(i64::MAX));
+        // Views give the signed OTLP/Arrow time as u64; read it back as signed, as the batch metadata does, so a time
+        // before 1970 keeps its value.
+        self.write_datetime(&mut row, timestamp as i64);
 
         for attr in record.attributes() {
             let Ok(key) = std::str::from_utf8(attr.key()) else {
                 continue;
             };
-            if key == FIELD_TIMESTAMP || Some(key) == type_hints_attribute {
+            // A Bond field needs a name, and the Geneva Monitoring Agent never writes an empty one.
+            if key.is_empty() || key == FIELD_TIMESTAMP || Some(key) == type_hints_attribute {
                 continue;
             }
             let Some(value) = attr.value() else {
@@ -1343,8 +1352,7 @@ impl AttributesRowEncoder {
         Some(hints)
     }
 
-    /// Write an integer value as its hinted type. Returns `None`, writing nothing, if the value doesn't suit the
-    /// hint.
+    /// Write a value as its hinted type. Returns `None`, writing nothing, if the value doesn't suit the hint.
     fn write_hinted_value<'value, V>(
         &mut self,
         row: &mut Vec<u8>,
@@ -1354,6 +1362,14 @@ impl AttributesRowEncoder {
     where
         V: AnyValueView<'value>,
     {
+        if hint == TypeHint::DateTime {
+            // A producer that can't express a date-time as int64 nanoseconds (outside 1677 to 2262) sends its text.
+            if let Some(text) = value_as_utf8(value) {
+                BondWriter::write_string(row, text);
+                return Some((BondDataType::BT_STRING, Some(SPECIFIC_TYPE_DATE_TIME)));
+            }
+        }
+
         let value = value.as_int64()?;
         match hint {
             TypeHint::Int32 => {
@@ -4738,6 +4754,7 @@ mod tests {
                 string_attr("env_name", "row env"),
                 int_attr("__csver__", 0x400),
                 string_attr("PartB._typeName", "Log"),
+                string_attr("", "no name"),
             ],
             ..Default::default()
         };
@@ -4776,8 +4793,10 @@ mod tests {
         );
     }
 
-    /// Scenario: A record without a time or observed time is encoded in the attributes layout.
-    /// Guarantees: `TIMESTAMP` is the Unix epoch in the same format the Geneva Monitoring Agent uses for an empty time.
+    /// Scenario: A record without a time or observed time, and one with a time before 1970, are encoded in the
+    /// attributes layout.
+    /// Guarantees: `TIMESTAMP` is the Unix epoch in the same format the Geneva Monitoring Agent uses for an empty time,
+    /// and a time before 1970 (a negative signed time) keeps its value.
     #[test]
     fn attributes_layout_writes_epoch_for_missing_time() {
         let log = LogRecord::default();
@@ -4785,11 +4804,19 @@ mod tests {
         let row = encode_attributes_row(&mut AttributesRowEncoder::default(), &log, None);
 
         assert_eq!(row, vec![timestamp_field("1970-01-01T00:00:00.0000000Z")]);
+
+        let before_1970 = LogRecord {
+            time_unix_nano: (-1_000_000_000_i64) as u64,
+            ..Default::default()
+        };
+        let row = encode_attributes_row(&mut AttributesRowEncoder::default(), &before_1970, None);
+        assert_eq!(row, vec![timestamp_field("1969-12-31T23:59:59.0000000Z")]);
     }
 
     /// Scenario: A record's type hint attribute names columns with `i32`, `u64` and `dt`, plus malformed and
     /// unknown entries and hints that don't suit their values.
-    /// Guarantees: Hinted integers are written as `BT_INT32`, `BT_UINT64` (same bits) and date-time strings; values
+    /// Guarantees: Hinted integers are written as `BT_INT32`, `BT_UINT64` (same bits) and date-time strings, and a
+    /// `dt`-hinted string is written as is, marked as a date-time; values
     /// that don't suit their hint and malformed or unknown entries fall back to the value's own type; the hint
     /// attribute isn't written.
     #[test]
@@ -4799,7 +4826,7 @@ mod tests {
             attributes: vec![
                 string_attr(
                     "mds.types",
-                    "Level=i32;Seq=u64;PreciseTimeStamp=dt;Malformed;Unknown=f32;=i32;Big=i32;Name=i32",
+                    "Level=i32;Seq=u64;PreciseTimeStamp=dt;Malformed;Unknown=f32;=i32;Big=i32;Name=i32;Old=dt",
                 ),
                 int_attr("Level", 4),
                 int_attr("Seq", -1),
@@ -4808,6 +4835,7 @@ mod tests {
                 string_attr("Name", "not an integer"),
                 int_attr("Unknown", 5),
                 int_attr("Malformed", 6),
+                string_attr("Old", "1601-01-01T00:00:00.0000000Z"),
             ],
             ..Default::default()
         };
@@ -4838,6 +4866,12 @@ mod tests {
                 ),
                 column("Unknown", BondDataType::BT_INT64, RowValue::I64(5)),
                 column("Malformed", BondDataType::BT_INT64, RowValue::I64(6)),
+                (
+                    "Old".to_string(),
+                    BondDataType::BT_STRING,
+                    Some(SPECIFIC_TYPE_DATE_TIME),
+                    RowValue::Str("1601-01-01T00:00:00.0000000Z".to_string()),
+                ),
             ]
         );
     }
@@ -4887,7 +4921,7 @@ mod tests {
     }
 
     /// Scenario: Two records of one event, with resource and scope attributes, are encoded in the attributes
-    /// layout; they have the same column names and Bond types but only one marks its column as a date-time.
+    /// layout; both have a string column with the same name, and only one hints it as a date-time.
     /// Guarantees: Resource and scope attributes aren't added to the rows, and the rows get separate schemas
     /// because schemas also compare `SpecificType`.
     #[test]
@@ -4899,7 +4933,7 @@ mod tests {
             time_unix_nano: 1_700_000_000_000_000_000,
             attributes: vec![
                 string_attr("types", hint),
-                int_attr("PreciseTimeStamp", 1_700_000_000_000_000_000),
+                string_attr("PreciseTimeStamp", "2023-11-14T22:13:20.0000000Z"),
             ],
             ..Default::default()
         };
@@ -4959,7 +4993,7 @@ mod tests {
         ]);
         let unhinted = schema_md5(&[
             timestamp,
-            field("PreciseTimeStamp", 2, BondDataType::BT_INT64, None),
+            field("PreciseTimeStamp", 2, BondDataType::BT_STRING, None),
         ]);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].event_name, "MyEvent");
@@ -4968,5 +5002,27 @@ mod tests {
             batches[0].metadata.schema_ids,
             format!("{hinted};{unhinted}")
         );
+    }
+
+    /// Scenario: One batch has a record before 1970, one after, and one without a time.
+    /// Guarantees: The batch's start and end times are the earliest and latest signed record times, ignoring the
+    /// record without a time, so a time before 1970 doesn't invert the range.
+    #[test]
+    fn batch_time_range_compares_signed_times() {
+        let before_1970 = (-1_000_000_000_i64) as u64;
+        let logs: Vec<LogRecord> = [before_1970, 1_700_000_000_000_000_000, 0]
+            .into_iter()
+            .map(|time_unix_nano| LogRecord {
+                time_unix_nano,
+                ..Default::default()
+            })
+            .collect();
+
+        let batches =
+            encode_log_batch_via_proto(&OtlpEncoder::new(), &logs, &make_metadata("ns")).unwrap();
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].metadata.start_time, before_1970);
+        assert_eq!(batches[0].metadata.end_time, 1_700_000_000_000_000_000);
     }
 }
