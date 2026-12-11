@@ -234,11 +234,13 @@ impl AttributesRowLayout {
     ///
     /// Its value is a string of `Name=type` entries separated by `;`, for example
     /// `Level=i32;Seq=u64;PreciseTimeStamp=dt`. Each entry applies to the record attribute called `Name`,
-    /// whose value must be an integer:
+    /// whose value must be an integer (or, for `dt`, a string). Names containing `;` or `=` can't be hinted:
     /// - `i32`: written as a 32-bit integer; the value must be in the `i32` range.
     /// - `u64`: written as an unsigned 64-bit integer with the same bits as the `i64` value, so producers
     ///   send a `u64` above `i64::MAX` as the `i64` with the same bit pattern.
     /// - `dt`: nanoseconds since the Unix epoch, written as a date-time in the same format as `TIMESTAMP`.
+    ///   A string value is written as is and marked as a date-time, for dates int64 nanoseconds can't hold
+    ///   (before 1677 or after 2262).
     ///
     /// Other attributes don't need hints: strings, booleans, `i64` and `f64` values keep their own types.
     /// Unknown types and malformed entries are ignored, and a value that doesn't suit its hint is written

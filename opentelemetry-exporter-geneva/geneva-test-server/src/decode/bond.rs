@@ -176,10 +176,11 @@ pub(crate) fn decode_row(schema: &DecodedSchema, row: &[u8]) -> Result<Value> {
     Ok(Value::Object(object))
 }
 
+/// JSON numbers can't be NaN or infinite, so those are returned as the strings `NaN`, `Infinity` and `-Infinity`.
 fn number_from_f64(value: f64) -> Result<Value> {
-    Number::from_f64(value)
+    Ok(Number::from_f64(value)
         .map(Value::Number)
-        .ok_or_else(|| anyhow!("non-finite float value"))
+        .unwrap_or_else(|| Value::String(value.to_string().replace("inf", "Infinity"))))
 }
 
 fn expect_bytes(cursor: &mut Cursor<&[u8]>, expected: &[u8]) -> Result<()> {
